@@ -38,9 +38,15 @@ def get_http_client() -> httpx.AsyncClient:
     return _http_client
 
 
-# Cache for Web3 clients (keyed by chain_id)
-# Stores dict with 'w3' (Web3 instance) and 'rpc_url' (string)
-_web3_cache: Dict[int, Dict[str, Any]] = {}
+# Cache for Web3 clients (keyed by rpc_url)
+_web3_cache: Dict[str, Any] = {}
+
+# RPC blacklist (URL -> expiry_timestamp)
+_rpc_blacklist: Dict[str, float] = {}
+RPC_BLACKLIST_DURATION = 300  # 5 minutes
+
+# Round-robin trackers (chain_id -> current_index)
+_rpc_round_robin: Dict[int, int] = {}
 
 
 async def _fetch_chainlist_json() -> Optional[List[Dict[str, Any]]]:
@@ -138,111 +144,107 @@ def _set_cached_erc20_metadata(chain_id: int, contract_address: str, decimals: O
     logger.debug(f"Cached ERC20 metadata for chain {chain_id}, contract {contract_address}: {_metadata_cache[cache_key]}")
 
 
-async def get_chainlist_rpc(chain_id: int) -> Optional[str]:
+async def get_chainlist_rpcs(chain_id: int) -> List[str]:
     """
-    Fetch RPC URL for a given chain ID from chainlist.org/rpcs.json
-    Uses cached data to avoid repeated downloads.
+    Fetch up to 20 RPC URLs for a given chain ID from chainlist.org/rpcs.json
     """
     global _chainlist_cache, _cache_timestamp
     
-    # Check if cache is valid
     current_time = time.time()
     if _chainlist_cache is None or (current_time - _cache_timestamp) > _cache_ttl:
-        logger.info("Fetching chainlist JSON (cache miss or expired)")
         _chainlist_cache = await _fetch_chainlist_json()
         _cache_timestamp = current_time
-        
-        if _chainlist_cache is None:
-            logger.error("Failed to fetch chainlist JSON")
-            return None
-    else:
-        logger.debug("Using cached chainlist data")
     
-    # Find chain by chainId
+    if not _chainlist_cache:
+        return []
+
+    rpcs = []
     for chain in _chainlist_cache:
         if chain.get("chainId") == chain_id:
-            rpc_list = chain.get("rpc", [])
-            if rpc_list and len(rpc_list) > 0:
-                # Get the first RPC URL
-                first_rpc = rpc_list[0]
-                if isinstance(first_rpc, dict):
-                    rpc_url = first_rpc.get("url")
-                    if rpc_url and isinstance(rpc_url, str):
-                        return rpc_url
-                elif isinstance(first_rpc, str):
-                    return first_rpc
+            for rpc_entry in chain.get("rpc", []):
+                url = rpc_entry.get("url") if isinstance(rpc_entry, dict) else rpc_entry
+                if url and isinstance(url, str) and url.startswith("http"):
+                    rpcs.append(url)
+                if len(rpcs) >= 20:
+                    break
+            break
+    return rpcs
+
+
+def get_next_rpc(chain_id: int, rpcs: List[str]) -> Optional[str]:
+    """
+    Get the next non-blacklisted RPC using round-robin.
+    """
+    current_time = time.time()
+    # Filter out blacklisted RPCs
+    valid_rpcs = [url for url in rpcs if _rpc_blacklist.get(url, 0) < current_time]
     
-    logger.warning(f"Chain ID {chain_id} not found in chainlist")
-    return None
+    if not valid_rpcs:
+        return None
+
+    index = _rpc_round_robin.get(chain_id, 0)
+    # Ensure index is within bounds of currently valid RPCs
+    index = index % len(valid_rpcs)
+    rpc_url = valid_rpcs[index]
+
+    # Update tracker for next time
+    _rpc_round_robin[chain_id] = (index + 1) % len(valid_rpcs)
+    return rpc_url
 
 
-def get_cached_web3(chain_id: int) -> Optional[Dict[str, Any]]:
+def blacklist_rpc(rpc_url: str):
     """
-    Get cached Web3 client for a chain_id if it exists and is still connected
-    Returns dict with 'w3' and 'rpc_url' if cached and connected, None otherwise
+    Temporarily blacklist an RPC URL.
     """
-    if chain_id in _web3_cache:
-        cache_entry = _web3_cache[chain_id]
-        w3 = cache_entry.get('w3')
+    _rpc_blacklist[rpc_url] = time.time() + RPC_BLACKLIST_DURATION
+    logger.warning(f"Blacklisted RPC: {rpc_url} for {RPC_BLACKLIST_DURATION} seconds")
+
+
+async def get_chainlist_rpc(chain_id: int) -> Optional[str]:
+    """
+    DEPRECATED: Use get_chainlist_rpcs and get_next_rpc for multi-RPC support.
+    """
+    rpcs = await get_chainlist_rpcs(chain_id)
+    return get_next_rpc(chain_id, rpcs)
+
+
+def get_web3_for_rpc(rpc_url: str) -> Optional[Any]:
+    """
+    Get or create Web3 instance for a specific RPC URL.
+    """
+    from web3 import Web3
+    if rpc_url in _web3_cache:
+        w3 = _web3_cache[rpc_url]
         try:
-            # Verify connection is still active
             if w3.is_connected():
-                logger.debug(f"Using cached Web3 client for chain {chain_id}")
-                return cache_entry
-            else:
-                # Connection lost, remove from cache
-                logger.warning(f"Cached Web3 client for chain {chain_id} lost connection, removing from cache")
-                del _web3_cache[chain_id]
-        except Exception as e:
-            # Error checking connection, remove from cache
-            logger.warning(f"Error checking cached Web3 client for chain {chain_id}: {e}, removing from cache")
-            del _web3_cache[chain_id]
+                return w3
+            del _web3_cache[rpc_url]
+        except Exception:
+            del _web3_cache[rpc_url]
+
+    try:
+        w3 = Web3(Web3.HTTPProvider(rpc_url, request_kwargs={'timeout': 10}))
+        if w3.is_connected():
+            _web3_cache[rpc_url] = w3
+            return w3
+    except Exception as e:
+        logger.warning(f"Failed to connect to RPC {rpc_url}: {e}")
     return None
-
-
-def set_cached_web3(chain_id: int, w3: Any, rpc_url: str):
-    """
-    Cache a Web3 client for a chain_id along with its RPC URL
-    """
-    _web3_cache[chain_id] = {
-        'w3': w3,
-        'rpc_url': rpc_url
-    }
-    logger.debug(f"Cached Web3 client for chain {chain_id}")
 
 
 async def get_or_create_web3(chain_id: int) -> Optional[Dict[str, Any]]:
     """
-    Get or create a Web3 client for a chain_id
-    Returns dict with 'w3' (Web3 instance) and 'rpc_url' (string) if available and connected,
-    otherwise creates and caches a new one
+    DEPRECATED: Use get_web3_for_rpc for explicit fallback control.
     """
-    from web3 import Web3
-    
-    # Try to get cached client
-    cached = get_cached_web3(chain_id)
-    if cached is not None:
-        return cached
-    
-    # Create new client
-    rpc_url = await get_chainlist_rpc(chain_id)
+    rpcs = await get_chainlist_rpcs(chain_id)
+    rpc_url = get_next_rpc(chain_id, rpcs)
     if not rpc_url:
         return None
-    
-    w3 = Web3(Web3.HTTPProvider(rpc_url, cache_allowed_requests=True))
-    
-    # Verify connection
-    if not w3.is_connected():
-        logger.error(f"Could not connect to RPC endpoint for chain {chain_id}")
-        return None
-    
-    # Cache the client
-    set_cached_web3(chain_id, w3, rpc_url)
-    logger.info(f"Created and cached new Web3 client for chain {chain_id}")
-    return {
-        'w3': w3,
-        'rpc_url': rpc_url
-    }
+
+    w3 = get_web3_for_rpc(rpc_url)
+    if w3:
+        return {'w3': w3, 'rpc_url': rpc_url}
+    return None
 
 
 async def fetch_btc_balance(address: str, full: bool = False) -> Union[float, Dict[str, Any]]:
@@ -280,43 +282,57 @@ async def fetch_btc_balance(address: str, full: bool = False) -> Union[float, Di
 
 async def fetch_evm_native_balance(chain_id: int, address: str, full: bool = False) -> Union[float, Dict[str, Any]]:
     """
-    Fetch native token balance for an EVM address
+    Fetch native token balance for an EVM address with RPC fallback.
     """
     from web3 import Web3
-    web3_info = await get_or_create_web3(chain_id)
-    if not web3_info:
-        raise Exception(f"Could not connect to RPC for chain {chain_id}")
-
-    w3, rpc_url = web3_info['w3'], web3_info['rpc_url']
     if not Web3.is_address(address):
         raise Exception("Invalid EVM address format")
 
-    balance_wei = w3.eth.get_balance(Web3.to_checksum_address(address))
-    balance_ether = Web3.from_wei(balance_wei, "ether")
+    rpcs = await get_chainlist_rpcs(chain_id)
+    if not rpcs:
+        raise Exception(f"No RPCs found for chain {chain_id}")
 
-    if full:
-        return {
-            "address": address,
-            "chain_id": chain_id,
-            "balance_wei": str(balance_wei),
-            "balance_ether": str(balance_ether),
-            "rpc_url": rpc_url
-        }
-    return float(balance_ether)
+    # Try up to 20 RPCs
+    last_error = None
+    for _ in range(min(len(rpcs), 20)):
+        rpc_url = get_next_rpc(chain_id, rpcs)
+        if not rpc_url: break
+
+        w3 = get_web3_for_rpc(rpc_url)
+        if not w3:
+            blacklist_rpc(rpc_url)
+            continue
+
+        try:
+            balance_wei = w3.eth.get_balance(Web3.to_checksum_address(address))
+            balance_ether = Web3.from_wei(balance_wei, "ether")
+
+            if full:
+                return {
+                    "address": address, "chain_id": chain_id,
+                    "balance_wei": str(balance_wei), "balance_ether": str(balance_ether),
+                    "rpc_url": rpc_url
+                }
+            return float(balance_ether)
+        except Exception as e:
+            logger.warning(f"RPC failure for {rpc_url}: {e}")
+            blacklist_rpc(rpc_url)
+            last_error = e
+
+    raise Exception(f"Failed to fetch EVM native balance after trying multiple RPCs: {last_error}")
 
 
 async def fetch_evm_erc20_balance(chain_id: int, erc20_contract_address: str, address: str, full: bool = False) -> Union[float, Dict[str, Any]]:
     """
-    Fetch ERC20 token balance for an EVM address
+    Fetch ERC20 token balance for an EVM address with RPC fallback.
     """
     from web3 import Web3
-    web3_info = await get_or_create_web3(chain_id)
-    if not web3_info:
-        raise Exception(f"Could not connect to RPC for chain {chain_id}")
-
-    w3, rpc_url = web3_info['w3'], web3_info['rpc_url']
     if not Web3.is_address(address) or not Web3.is_address(erc20_contract_address):
         raise Exception("Invalid address format")
+
+    rpcs = await get_chainlist_rpcs(chain_id)
+    if not rpcs:
+        raise Exception(f"No RPCs found for chain {chain_id}")
 
     erc20_abi = [
         {"constant": True, "inputs": [{"name": "_owner", "type": "address"}], "name": "balanceOf", "outputs": [{"name": "balance", "type": "uint256"}], "type": "function"},
@@ -324,38 +340,50 @@ async def fetch_evm_erc20_balance(chain_id: int, erc20_contract_address: str, ad
         {"constant": True, "inputs": [], "name": "symbol", "outputs": [{"name": "", "type": "string"}], "type": "function"}
     ]
 
-    contract = w3.eth.contract(address=Web3.to_checksum_address(erc20_contract_address), abi=erc20_abi)
+    last_error = None
+    for _ in range(min(len(rpcs), 20)):
+        rpc_url = get_next_rpc(chain_id, rpcs)
+        if not rpc_url: break
 
-    # Check metadata cache
-    metadata = _get_cached_erc20_metadata(chain_id, erc20_contract_address)
-    decimals = metadata.get("decimals") if metadata else None
-    symbol = metadata.get("symbol") if metadata else None
+        w3 = get_web3_for_rpc(rpc_url)
+        if not w3:
+            blacklist_rpc(rpc_url)
+            continue
 
-    if decimals is None:
-        try: decimals = contract.functions.decimals().call()
-        except Exception: decimals = 18
-        _set_cached_erc20_metadata(chain_id, erc20_contract_address, decimals=decimals)
+        try:
+            contract = w3.eth.contract(address=Web3.to_checksum_address(erc20_contract_address), abi=erc20_abi)
 
-    if full and symbol is None:
-        try: symbol = contract.functions.symbol().call()
-        except Exception: symbol = "UNKNOWN"
-        _set_cached_erc20_metadata(chain_id, erc20_contract_address, symbol=symbol)
+            # Metadata fetching
+            metadata = _get_cached_erc20_metadata(chain_id, erc20_contract_address)
+            decimals = metadata.get("decimals") if metadata else None
+            symbol = metadata.get("symbol") if metadata else None
 
-    balance_raw = contract.functions.balanceOf(Web3.to_checksum_address(address)).call()
-    balance_formatted = balance_raw / (10 ** decimals)
+            if decimals is None:
+                try: decimals = contract.functions.decimals().call()
+                except Exception: decimals = 18
+                _set_cached_erc20_metadata(chain_id, erc20_contract_address, decimals=decimals)
 
-    if full:
-        return {
-            "address": address,
-            "chain_id": chain_id,
-            "contract_address": erc20_contract_address,
-            "balance_raw": str(balance_raw),
-            "balance_formatted": str(balance_formatted),
-            "decimals": decimals,
-            "symbol": symbol,
-            "rpc_url": rpc_url
-        }
-    return float(balance_formatted)
+            if full and symbol is None:
+                try: symbol = contract.functions.symbol().call()
+                except Exception: symbol = "UNKNOWN"
+                _set_cached_erc20_metadata(chain_id, erc20_contract_address, symbol=symbol)
+
+            balance_raw = contract.functions.balanceOf(Web3.to_checksum_address(address)).call()
+            balance_formatted = balance_raw / (10 ** decimals)
+
+            if full:
+                return {
+                    "address": address, "chain_id": chain_id, "contract_address": erc20_contract_address,
+                    "balance_raw": str(balance_raw), "balance_formatted": str(balance_formatted),
+                    "decimals": decimals, "symbol": symbol, "rpc_url": rpc_url
+                }
+            return float(balance_formatted)
+        except Exception as e:
+            logger.warning(f"RPC failure for {rpc_url}: {e}")
+            blacklist_rpc(rpc_url)
+            last_error = e
+
+    raise Exception(f"Failed to fetch ERC20 balance after trying multiple RPCs: {last_error}")
 
 
 async def update_balance(endpoint: str, params: dict) -> float:

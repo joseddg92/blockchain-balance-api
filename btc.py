@@ -48,9 +48,10 @@ async def get_btc_balance(address: str, full: bool = False):
         logger.info(f"API Response [GET /btc/{address}]: {json.dumps(result, default=str)}")
         return result
             
-    except Exception as e:
-        logger.error(f"HTTP error fetching BTC balance: {e}")
-        raise HTTPException(status_code=503, detail="Service unavailable")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error fetching BTC balance: {e}")
-        raise HTTPException(status_code=500, detail=f"Internal server error: {str(e)}")
+        if "not found" in str(e).lower():
+            raise HTTPException(status_code=404, detail="Bitcoin address not found")
+        raise HTTPException(status_code=503, detail="Service unavailable")

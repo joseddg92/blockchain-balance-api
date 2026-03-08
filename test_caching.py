@@ -1,4 +1,5 @@
 import pytest
+import asyncio
 from fastapi.testclient import TestClient
 from app import app
 from utils import _balance_cache, MAX_BALANCE_CACHE_SIZE
@@ -13,20 +14,20 @@ def clear_cache():
 def test_btc_cache():
     address = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
 
-    with patch("utils.fetch_btc_balance", new_callable=AsyncMock) as mock_fetch:
-        mock_fetch.return_value = 1.23
+    with patch("btc.update_balance", new_callable=AsyncMock) as mock_update:
+        mock_update.return_value = 1.23
 
-        # First request should call fetch
+        # First request should call fetch (via update_balance)
         response = client.get(f"/btc/{address}")
         assert response.status_code == 200
         assert response.json() == 1.23
-        assert mock_fetch.call_count == 1
+        assert mock_update.call_count == 1
 
         # Second request should use cache
         response = client.get(f"/btc/{address}")
         assert response.status_code == 200
         assert response.json() == 1.23
-        assert mock_fetch.call_count == 1
+        assert mock_update.call_count == 1
 
 def test_btc_full_bypass_cache():
     address = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
